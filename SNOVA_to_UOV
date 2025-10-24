@@ -1,0 +1,325 @@
+//parameters
+
+F16,_ := ExtensionField<GF(2),x|x^4+x+1>; //this should be the same field as in specs 
+ell := 3; v:= 25; o := 8;
+n := v+o;
+m := o;
+seed_pub := 1;
+seed_priv := 0;
+
+
+
+
+//define S according to p.14 of specs where F16.1 refers to the generator of the group of units in F16
+case ell:
+    when 2:
+        S := Matrix(F16,2,2,[F16.1^3,F16.1^10,F16.1^10,F16.1^5]);
+    when 3:
+        S := Matrix(F16,3,3,[F16.1^3,F16.1^10,F16.1^5,F16.1^10,F16.1^5,F16.1^5,F16.1^5,F16.1^8,F16.1^2]);
+    when 4: 
+        S := Matrix(F16,4,4,[F16.1^3,F16.1^10,F16.1^5,F16.1^8,F16.1^10,F16.1^5,F16.1^8,F16.1^2,F16.1^5,F16.1^8,F16.1^2,F16.1^4,F16.1^5,F16.1^2,F16.1^4,F16.1^1]);
+end case;
+
+R := Parent(S);
+
+//Algorithms
+
+//Algorithm 1 of spec to generate elements of F16[S]
+//INPUT: tuple of ell elements in F16
+//OUTPUT: a non-zero element of F16[S]
+
+Generate_F16S := function(tuple)
+    if #tuple ne ell then
+        error "tuple doesn't have correct number of elements";
+    else 
+        if tuple[#tuple] eq 0 then
+            if tuple[1] ne 0 then
+                tuple[#tuple] := 16 - tuple[1];
+            else 
+                tuple[#tuple] := 15;
+            end if;
+        end if;
+    end if;
+    element := tuple[1]*IdentityMatrix(F16, ell);
+    for i in [1..(ell-1)] do
+        element := element + tuple[i+1]*S^i;
+    end for;
+    return element;
+end function;
+
+
+// INPUT: any ℓ×ℓ matrices M and S over GF(16)
+// OUTPUT: an invertible matrix of the form M + a*S for some a ∈ GF(16)*
+Generate_inv_mat := function(M)
+    if Determinant(M) ne 0 then
+        return M;
+    end if;
+
+    F := BaseRing(M);
+    for a in F do
+        if a ne F!0 then
+            if Determinant(M + a*S) ne 0 then
+                return M + a*S;
+            end if;
+        end if;
+    end for;
+    error "No a ∈ GF(16)* produced an invertible M + aS.";
+end function;
+
+//Algorithm 3 to generate T
+//INPUT: private seed seed_priv and parameters v,o
+//OUTPUT: v x o matrix T12 with entries in F16S
+//NOVA uses as hash SHAKE256 (and later AES), we set seed to input of hash functions and then use the pseudorandomness generated to emulate the hash function
+
+Generate_T := function(v, o, seed_priv)
+
+    // preserve caller's RNG state
+    old := GetSeed();
+    SetSeed(seed_priv);
+
+
+    entries := [];
+    for i in [1..v] do
+        for j in [1..o] do
+            coeffs := [ Random(F16) : k in [1..ell] ];
+            Append(~entries, Generate_F16S(coeffs));   // ensures nonzero in F16[S]
+        end for;
+    end for;
+
+    // restore RNG state
+    SetSeed(old);
+
+    M := Matrix(R, v, o, entries);
+    return M;          // [T^{12}] over F16[S]
+end function;
+
+T12 := Generate_T(v,o,seed_priv);
+
+// Transpose over F16[S] = Mat_ell(F16): swap blocks AND transpose each inner block
+BlockwiseTranspose := function(M)
+    r := Nrows(M); c := Ncols(M);
+    N := ZeroMatrix(BaseRing(M), c, r);
+    for i in [1..r] do
+        for j in [1..c] do
+            N[j][i] := Transpose(M[i][j]);  // inner ell×ell transpose
+        end for;
+    end for;
+    return N;
+end function;
+
+//Algorithm 4 to generate random part of public key
+//INPUT: parameters v,o,ell and public seed seed_pub
+//OUTPUT: matrices A_alpha, B_alpha, Q_alpha1 and Q_alpha2 for 1 leq alpha leq ell^2 and the entries P_i11,P_i12,P_i21 for 1 leq i leq m
+//As before use instead of AES hash instead magma pseudorandomness seeded with seed_pub
+
+
+
+Generate_randompart_pubkey := function(v,o,m,seed_pub)
+    SetSeed(seed_pub);
+    //Generate matrices P11_i, P12_i, P21 of dimensions vxv, vxo, oxv over F16
+    P11_matrices := [];
+    P12_matrices := [];
+    P21_matrices := [];
+    A_matrices := [];
+    B_matrices := [];
+    Qi1_matrices := [];
+    Qi2_matrices := [];
+    for i in [1..m] do
+        Append(~P11_matrices, RandomMatrix(R,v,v));
+        Append(~P12_matrices, RandomMatrix(R,v,o));
+        Append(~P21_matrices, RandomMatrix(R,o,v));
+    end for;
+    //matrices A_i, B_i ell x ell matrices over F16
+    for i in [1..ell^2] do
+        Append(~A_matrices, RandomMatrix(F16, ell, ell));
+        Append(~B_matrices, RandomMatrix(F16, ell, ell));
+    end for;
+    //matrices Qi1 and Qi2 are ell x ell matrices over F16 in F16S
+    for i in [1..ell^2] do
+        S_poly_coeff_1 := [];
+        S_poly_coeff_2 := [];
+        for k in [1..ell] do
+            Append(~S_poly_coeff_1, Random(F16));
+            Append(~S_poly_coeff_2, Random(F16));
+        end for;
+        Append(~Qi1_matrices,Generate_inv_mat(Generate_F16S(S_poly_coeff_1)));
+        Append(~Qi2_matrices,Generate_inv_mat(Generate_F16S(S_poly_coeff_2)));
+    end for;
+    return A_matrices, B_matrices, Qi1_matrices, Qi2_matrices, P11_matrices, P12_matrices, P21_matrices;
+end function;
+A_matrices,B_matrices,Qi1_matrices,Qi2_matrices, P11_matrices, P12_matrices, P21_matrices := Generate_randompart_pubkey(v,o,m,seed_pub); //generate random part of pubkey
+
+
+
+//Algorithm 5 to generate public key
+//INPUT: parameters v,o,ell, public seed seed_pub and private seed seed_priv
+//OUTPUT: public key (seed_pub, P_i^(22) for 1 leq i leq m)
+
+PubGen := function(v,o, P11_matrices,P12_matrices,P21_matrices)
+    m := o;
+    P22_matrices := [];
+    for i in [1..m] do
+        P22_matrix := BlockwiseTranspose(T12)*(P11_matrices[i]*T12 + P12_matrices[i]) + P21_matrices[i]*T12;
+        Append(~P22_matrices,P22_matrix);
+    end for;
+    return seed_pub, P22_matrices;
+end function;
+
+seed_pub, P22_matrices := PubGen(v,o, P11_matrices, P12_matrices, P21_matrices); //public key
+
+
+
+
+//Algorithm 6 to generate private key
+//INPUT: parameters v,o,ell, public seed seed_pub and private seed seed_priv
+//OUTPUT: private key (T12, F11_i, F12_i, F21_i for i in [1..m]
+
+PrivGen := function(v,o,P11_matrices,P12_matrices,P21_matrices,T12)
+    m := o;
+    F11_matrices := [];
+    F12_matrices := [];
+    F21_matrices := [];
+    for i in [1..m] do
+        F11_matrices[i] := P11_matrices[i];
+        F12_matrices[i] := P11_matrices[i]*T12+P12_matrices[i];
+        F21_matrices[i] := Transpose(T12)*P11_matrices[i] + P21_matrices[i];
+    end for;
+    return T12, F11_matrices, F12_matrices, F21_matrices;
+end function;
+
+
+T12, F11_matrices, F12_matrices, F21_matrices := PrivGen(v,o,P11_matrices,P12_matrices,P21_matrices,T12); //private key
+
+//TEST
+
+
+F22_matrices := [];
+for i in [1..m] do
+    F22_matrix := ZeroMatrix(R,o,o);
+    Append(~F22_matrices,F22_matrix);
+end for;
+
+F_matrices := [];
+for i in [1..m] do
+    F_matrix := VerticalJoin(HorizontalJoin(F11_matrices[i],F12_matrices[i]),HorizontalJoin(F21_matrices[i],F22_matrices[i]));
+    Append(~F_matrices,F_matrix);
+end for;
+
+
+// Computes x^T * P * x 
+
+QEval := function(P, x)
+
+
+    // Evaluate x^T * P * x
+    val := Transpose(x) * P * x;
+
+    // Result is a 1×1 matrix — return scalar
+    return val[1][1];
+end function;
+
+Computation := function(matrices, vec)
+    out := ZeroMatrix(BaseRing(vec),m,1);
+    for i in [1..m] do 
+        out[i][1] := QEval(matrices[i],vec);
+    end for;
+    return out;
+end function; 
+
+
+
+oilvect_sec := RandomMatrix(F16,n*ell,1);
+for i in [1..n*ell-o*ell] do
+    oilvect_sec[i][1] := 0;
+end for;
+
+
+
+
+Convert_RMatrix_to_F16Matrix := function(M,ell)
+    R_in := Parent(M);
+
+    v_rows := Nrows(M); 
+    o_cols := Ncols(M); 
+
+    total_rows := v_rows * ell;
+    total_cols := o_cols * ell;
+
+    M_prime := ZeroMatrix(F16, total_rows, total_cols);
+
+    // Iterate through the block structure of M
+    for i in [1..v_rows] do
+        for j in [1..o_cols] do
+            // M[i, j] is the ell x ell block over F16
+            Block := M[i, j]; 
+
+            // Calculate the starting row and column indices for the block in M_prime
+            start_row := (i - 1) * ell + 1;
+            start_col := (j - 1) * ell + 1;
+
+            // Copy the contents of the ell x ell block into M_prime
+            for r in [1..ell] do
+                for c in [1..ell] do
+                    M_prime[start_row + r - 1][start_col + c - 1] := Block[r][c];
+                end for;
+            end for;
+        end for;
+    end for;
+
+    return M_prime;
+end function;
+
+P11F16_matrices := [];
+P12F16_matrices := [];
+P21F16_matrices := [];
+P22F16_matrices := [];
+
+for i in [1..m] do
+    P11F16_matrices[i] := Convert_RMatrix_to_F16Matrix(P11_matrices[i],ell);
+    P12F16_matrices[i] := Convert_RMatrix_to_F16Matrix(P12_matrices[i],ell);
+    P21F16_matrices[i] := Convert_RMatrix_to_F16Matrix(P21_matrices[i],ell);
+    P22F16_matrices[i] := Convert_RMatrix_to_F16Matrix(P22_matrices[i],ell);
+end for;
+
+T12F16 := Convert_RMatrix_to_F16Matrix(T12,ell);
+
+P_matrices := [];
+for i in [1..m] do
+    P_matrix := VerticalJoin(HorizontalJoin(P11F16_matrices[i],P12F16_matrices[i]),HorizontalJoin(P21F16_matrices[i],P22F16_matrices[i]));
+    Append(~P_matrices,P_matrix);
+end for;
+
+
+
+
+
+
+
+Iv := ScalarMatrix(F16,v*ell,1);
+Io := ScalarMatrix(F16,o*ell,1);
+Zov := ZeroMatrix(F16,o*ell,v*ell);
+T := VerticalJoin(HorizontalJoin(Iv,T12F16),HorizontalJoin(Zov,Io));
+Tinv := T;
+
+
+
+oilvect := T * oilvect_sec;
+oilvectors := [];
+oilvectors[1] := oilvect;
+
+
+count := 1;
+for i in [1..ell-1] do
+    oilvector := ZeroMatrix(F16,n*ell,1);
+    for j in [1..n] do
+        Block := Submatrix(oilvect,(j-1)*ell+1,1,ell,1);
+        for k in [1..ell] do
+            oilvector[(j-1)*ell+k][1] := Block[k][1];
+        end for;
+    end for;
+    Append(~oilvectors,oilvector);
+end for;
+
+for i in [1..ell] do
+    Computation(P_matrices,oilvectors[i]);
+end for;
